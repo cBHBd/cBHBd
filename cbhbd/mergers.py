@@ -26,11 +26,11 @@ def _get_IMBH_data(self):
         self.genIMBH = None
         self.aBHgenIMBH = None
         return
-    kmax = len(self.bhv[:, 0]) - np.nanargmax(np.flip(self.bhv[:, 0])) - 1
-    self.mIMBH = self.bhv[kmax, 0]
-    self.chiIMBH = self.bhv[kmax, 1]
-    self.genIMBH = self.bhv[kmax, 3]
-    self.aBHgenIMBH = self.bhv[kmax, 4]
+    kmaxIMBH = len(self.bhv[:, 0]) - np.nanargmax(np.flip(self.bhv[:, 0])) - 1
+    self.mIMBH = self.bhv[kmaxIMBH, 0]
+    self.chiIMBH = self.bhv[kmaxIMBH, 1]
+    self.genIMBH = self.bhv[kmaxIMBH, 3]
+    self.aBHgenIMBH = self.bhv[kmaxIMBH, 4]
 
     assert not ((self.aBHgenIMBH > 0) and not self.add_aBH), "Can't have an aBH if not added previously"
 
