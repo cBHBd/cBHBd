@@ -3,6 +3,37 @@ import warnings
 import abc
 
 
+def isotropic_unit_vector(rng):
+    # Unit vector drawn from an isotropic distribution (uniform in cos(theta), not in theta)
+    cos_theta = rng.uniform(-1, 1)
+    sin_theta = np.sqrt(1 - cos_theta ** 2)
+    phi = rng.uniform(0, 2 * np.pi)
+    return np.array([sin_theta * np.cos(phi), sin_theta * np.sin(phi), cos_theta])
+
+
+def bhpt_remnant_spin(bhpt_model, q):
+    # Remnant spin of a non-spinning binary with mass ratio q from BHPTNRSurRemnant (Islam et al. 2023). Do not take
+    # the spin from BHPTNRSurRemnant.evaluate_fit: in bhptnrremnant 0.0.3 it returns 1 - chi_f, because
+    # _evaluate_Sf_fit_at_Xfit applies the mass transform (1 - 10**x) instead of the spin transform (10**x). We evaluate
+    # the spin fit with the correct transform, so the result stays right if the package is fixed.
+    sf_gpr = bhpt_model.sf_model.predict(bhpt_model._X_parameterization(q))
+    return float(np.ravel(bhpt_model._gpr_output_to_remnant_spin(sf_gpr))[0])
+
+
+def kick_islam26(kick_q200, kick_prec, q, S1, S2, rng):
+    # GW recoil kick in km/s from Islam et al. (2026): the non-spinning model for S1 = S2 = 0, and the precessing
+    # normalising-flow model otherwise.
+    if S1 == 0 and S2 == 0:
+        return kick_q200(q, S1, S2, return_std=False)
+    # The flow samples with torch's global RNG. Seed it from rng on every call, so the kicks only depend on rng (not on
+    # when the flow was built or on other torch usage), and restore torch's state afterwards.
+    import torch
+    torch_seed = int(rng.integers(2 ** 63))
+    with torch.random.fork_rng():
+        torch.manual_seed(torch_seed)
+        return kick_prec(q, S1, S2, num_samples=1)[0]
+
+
 class RemnantModel(abc.ABC):
     def __init__(self):
         pass
@@ -46,17 +77,8 @@ class RemnantModelVarma19Islam23(RemnantModel):
         q = m1 / m2
 
         if q <= 6:
-            theta_S1 = rng.uniform(0, np.pi)
-            phi_S1 = rng.uniform(0, 2 * np.pi)
-            theta_S2 = rng.uniform(0, np.pi)
-            phi_S2 = rng.uniform(0, 2 * np.pi)
-
-            S1_vec = S1 * np.array([np.sin(theta_S1) * np.cos(phi_S1),
-                                    np.sin(theta_S1) * np.sin(phi_S1),
-                                    np.cos(theta_S1)])
-            S2_vec = S2 * np.array([np.sin(theta_S2) * np.cos(phi_S2),
-                                    np.sin(theta_S2) * np.sin(phi_S2),
-                                    np.cos(theta_S2)])
+            S1_vec = S1 * isotropic_unit_vector(rng)
+            S2_vec = S2 * isotropic_unit_vector(rng)
 
             warnings.filterwarnings("ignore", category=UserWarning)
             m_rem, chi_f_vec, v_kick_vec, _, _, _ = self.nr_model_lowq.all(m1 / m2, S1_vec, S2_vec)
@@ -64,7 +86,8 @@ class RemnantModelVarma19Islam23(RemnantModel):
             v_kick = np.linalg.norm(v_kick_vec)
             warnings.filterwarnings("default", category=UserWarning)
         else:
-            m_rem, _, chi_f, _, v_kick, _, _, _ = self.nr_model_emr.evaluate_fit(q)
+            m_rem, _, _, _, v_kick, _, _, _ = self.nr_model_emr.evaluate_fit(q)
+            chi_f = bhpt_remnant_spin(self.nr_model_emr, q)
         m_rem *= (m1 + m2)
         v_kick *= self.C_KM_S
 
@@ -182,36 +205,66 @@ class RemnantModelIslam26(RemnantModel):
         q = m1 / m2
 
         if q <= 6:
-            theta_S1 = rng.uniform(0, np.pi)
-            phi_S1 = rng.uniform(0, 2 * np.pi)
-            theta_S2 = rng.uniform(0, np.pi)
-            phi_S2 = rng.uniform(0, 2 * np.pi)
-
-            S1_vec = S1 * np.array([np.sin(theta_S1) * np.cos(phi_S1),
-                                    np.sin(theta_S1) * np.sin(phi_S1),
-                                    np.cos(theta_S1)])
-            S2_vec = S2 * np.array([np.sin(theta_S2) * np.cos(phi_S2),
-                                    np.sin(theta_S2) * np.sin(phi_S2),
-                                    np.cos(theta_S2)])
+            S1_vec = S1 * isotropic_unit_vector(rng)
+            S2_vec = S2 * isotropic_unit_vector(rng)
 
             warnings.filterwarnings("ignore", category=UserWarning)
             m_rem, chi_f_vec, _, _, _, _ = self.nr_model_lowq.all(m1 / m2, S1_vec, S2_vec)
             chi_f = np.linalg.norm(chi_f_vec)
             warnings.filterwarnings("default", category=UserWarning)
         else:
-            m_rem, _, chi_f, _, _, _, _, _ = self.nr_model_emr.evaluate_fit(q)
+            m_rem = self.nr_model_emr.evaluate_fit(q)[0]
+            chi_f = bhpt_remnant_spin(self.nr_model_emr, q)
         m_rem *= (m1 + m2)
 
-        if S1 == 0 and S2 == 0:
-            v_kick = self.nr_model_kick_q200(q, S1, S2, return_std=False)
-        else:
-            # The flow samples with torch's global RNG. Seed it from rng on every call, so the kicks only depend on
-            # rng (not on when the flow was built or on other torch usage), and restore torch's state afterwards.
-            import torch
-            torch_seed = int(rng.integers(2 ** 63))
-            with torch.random.fork_rng():
-                torch.manual_seed(torch_seed)
-                v_kick = self.nr_model_kick_prec(q, S1, S2, num_samples=1)[0]
+        v_kick = kick_islam26(self.nr_model_kick_q200, self.nr_model_kick_prec, q, S1, S2, rng)
+
+        return m_rem, chi_f, v_kick
+
+
+class RemnantModelBoschini23Islam26(RemnantModel):
+    def __init__(self):
+        super().__init__()
+        warnings.filterwarnings("ignore", "Wswiglal-redir-stdio")
+        import surfinBH
+        from gwModels.remnants import gwModel_kick_q200
+        from gwModels.remnants import gwModel_kick_prec_flow
+        import os
+
+        self.nr_model_lowq = surfinBH.LoadFits("NRSur7dq4Remnant")
+        self.nr_model_emri = surfinBH.LoadFits("NRSur7dq4EmriRemnant")
+
+        dir_path = os.path.dirname(os.path.realpath(__file__))
+        self.nr_model_kick_q200 = gwModel_kick_q200
+        self.nr_model_kick_prec = gwModel_kick_prec_flow(f"{dir_path}/data").sample
+
+    def get_description(self):
+        return ("This model uses NRSur7dq4Remnant (Varma et al. 2019) for the remnant mass and spin of mergers with a "
+                "mass ratio q <= 6 (where q = m1/m2 and m2 <= m1), and NRSur7dq4EmriRemnant (Boschini et al. 2023, "
+                "https://arxiv.org/abs/2307.03435) for q > 6. NRSur7dq4EmriRemnant extends NRSur7dq4Remnant to "
+                "arbitrary mass ratios by joining it to the extreme-mass-ratio limit, and accounts for the spin "
+                "magnitudes and orientations of both BHs at all q. The kick velocity is computed as in "
+                "RemnantModelIslam26 (Islam et al. 2026, https://arxiv.org/pdf/2603.10170).")
+
+    def get_remnant(self, m1, m2, S1, S2, rng=None):
+        if rng is None:
+            rng = np.random.default_rng()
+
+        if m2 > m1:
+            m1, m2, S1, S2 = m2, m1, S2, S1
+        q = m1 / m2
+
+        S1_vec = S1 * isotropic_unit_vector(rng)
+        S2_vec = S2 * isotropic_unit_vector(rng)
+        nr_model = self.nr_model_lowq if q <= 6 else self.nr_model_emri
+
+        warnings.filterwarnings("ignore", category=UserWarning)
+        m_rem, chi_f_vec, _, _, _, _ = nr_model.all(q, S1_vec, S2_vec)
+        warnings.filterwarnings("default", category=UserWarning)
+        m_rem *= (m1 + m2)
+        chi_f = min(1., np.linalg.norm(chi_f_vec))
+
+        v_kick = kick_islam26(self.nr_model_kick_q200, self.nr_model_kick_prec, q, S1, S2, rng)
 
         return m_rem, chi_f, v_kick
 
